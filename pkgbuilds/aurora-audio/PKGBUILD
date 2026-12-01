@@ -1,43 +1,192 @@
 pkgname=aurora-audio
-pkgver=4.1.aurora3
-pkgrel=7
-pkgdesc='Aurora Apple Silicon PipeWire/WirePlumber DSP profiles including J700'
+pkgver=4.1.aurora4
+pkgrel=1
+pkgdesc='Aurora Apple Silicon PipeWire/WirePlumber DSP profiles including M3/M4/M5 and J700'
 arch=('aarch64')
 groups=('omarchy-platform-apple-silicon')
 url='https://github.com/aurora-silicon/asahi-audio'
 license=('MIT' 'GPL-2.0-only')
-_commit=06aec67a8ac866eb5b40f44634652beff454e297
-makedepends=('git' 'make')
+_commit=ca824f8db4d5a79a8221c054649f52a5b37af94d
+makedepends=('git' 'make' 'python')
 provides=("asahi-audio=$pkgver" "asahi-audio-aurora=$pkgver")
 conflicts=('asahi-audio' 'asahi-audio-aurora')
 replaces=('asahi-audio' 'asahi-audio-aurora')
-# J616s speakers and microphones, which asahi-audio at $_commit does not cover yet:
-# - graph-j616.json: aurora-silicon/asahi-audio c967141161be, firs/j616/graph.json (MIT)
-# - mic-j616.json: the same commit's firs/j616/mic.json (MIT)
-# - 99-asahi-j616.conf: the WirePlumber rules that put those graphs on hw:AppleJ616,1
-#   and hw:AppleJ616HPAI,0,
-#   and rank the separate headphone-jack card above DisplayPort audio
+# - keep-v1-speaker-graphs.patch: reverts aurora-silicon/asahi-audio#22 so
+#   j316, j413, j616 and j700 keep their PipeWire speaker graphs while Omarchy
+#   runs speakersafetyd / speakerguardd 0.1 instead of speakerguardd v2.
+# - gate-unprotected-j713-j714-speakers.patch: keeps J713/J714 microphone DSP
+#   graphs while gating their speaker routes and disabling their raw speaker
+#   PCMs until matched speaker protection profiles ship.
 # - speakersafetyd-j616.conf: aurora-silicon/alarm-aurora f757ef3e3a,
 #   packages/speakersafetyd-aurora-profiles/j616.conf (GPL-2.0-only): speakersafetyd
-#   2.0.1's j316.conf model values with the J616 sense layout
+#   2.0.1's j316.conf model values with the J616 sense layout.
 source=("asahi-audio::git+$url.git#commit=$_commit"
-        graph-j616.json
-        mic-j616.json
-        99-asahi-j616.conf
+        keep-v1-speaker-graphs.patch
+        gate-unprotected-j713-j714-speakers.patch
         speakersafetyd-j616.conf)
 sha256sums=('SKIP'
-            '2e23da890a094249cef03b3d74eca7a246794fcfbb2c255444b12df18db28dd0'
-            '41282b544dabe85725b1a58e97e3a5b657ec58afe75ef8dc90321ba2d696d418'
-            '3c0793f5896925b32e657dc5c1ad213651cacd0f6b9ef7405fff9460d1b8034f'
+            'aeb1c53c457efcbd5a4c472dddc8dbfea203b29cdc3f1ae25d56b1197a6e0287'
+            '5c6971ba36aaee352e024b6e2011e76081d56230204b293c2159caa696e4d139'
             'a410bfd1a17cb4ebaed95278152029c6e9dd5862d52a918c12a4b3db01f0ffaf')
+prepare() {
+  cd asahi-audio
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../keep-v1-speaker-graphs.patch
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../gate-unprotected-j713-j714-speakers.patch
+}
 package() {
   # The profile files can be packaged without installing the target audio stack.
   depends=('alsa-ucm-conf-aurora' 'pipewire-audio' 'wireplumber' 'bankstown'
            'lsp-plugins-lv2' 'triforce-lv2>=0.2.0' 'speakersafetyd' 'speakerguardd')
-  make -C asahi-audio install DESTDIR="$pkgdir" PREFIX=/usr
+  # Upstream's Makefile aliases target races j% board installs under parallel make.
+  make -j1 -C asahi-audio install DESTDIR="$pkgdir" PREFIX=/usr
   install -Dm644 asahi-audio/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 graph-j616.json "$pkgdir/usr/share/asahi-audio/j616/graph.json"
-  install -Dm644 mic-j616.json "$pkgdir/usr/share/asahi-audio/j616/mic.json"
-  install -Dm644 99-asahi-j616.conf "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/99-asahi-j616.conf"
   install -Dm644 speakersafetyd-j616.conf "$pkgdir/usr/share/speakersafetyd/apple/j616.conf"
+
+  # Verify every active WirePlumber filter-path, referenced FIR, and J713/J714 gate.
+  python - "$pkgdir" <<'VERIFY'
+from pathlib import Path
+import re, sys
+
+root = Path(sys.argv[1])
+wp_conf = root / "usr/share/wireplumber/wireplumber.conf.d/99-asahi.conf"
+
+# Minimal SPA-JSON parser (handles # comments, escaped strings, = / :, optional commas).
+def parse_spa_json(src):
+    tokens, i, n = [], 0, len(src)
+    while i < n:
+        ch = src[i]
+        if ch in " \t\r\n,":
+            i += 1
+        elif ch == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch in "{}[]=:":
+            tokens.append((ch, ch))
+            i += 1
+        elif ch == '"':
+            i += 1
+            buf = []
+            while i < n and src[i] != '"':
+                if src[i] == "\\" and i + 1 < n:
+                    i += 1
+                    buf.append({"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}.get(src[i], src[i]))
+                else:
+                    buf.append(src[i])
+                i += 1
+            assert i < n and src[i] == '"', "unterminated string"
+            i += 1
+            tokens.append(("STR", "".join(buf)))
+        else:
+            j = i
+            while j < n and src[j] not in " \t\r\n,{}[]=:":
+                if src[j] == "#":
+                    break
+                j += 1
+            tokens.append(("ATOM", src[i:j]))
+            i = j
+
+    pos = 0
+    def parse_val():
+        nonlocal pos
+        kind, val = tokens[pos]
+        if kind == "{":
+            pos += 1
+            obj = {}
+            while tokens[pos][0] != "}":
+                k_kind, k = tokens[pos]
+                assert k_kind in ("STR", "ATOM"), f"bad key {tokens[pos]}"
+                pos += 1
+                assert tokens[pos][0] in ("=", ":"), f"expected =/: after {k}"
+                pos += 1
+                obj[k] = parse_val()
+            pos += 1
+            return obj
+        if kind == "[":
+            pos += 1
+            arr = []
+            while tokens[pos][0] != "]":
+                arr.append(parse_val())
+            pos += 1
+            return arr
+        pos += 1
+        if kind == "STR":
+            return val
+        if val == "true":
+            return True
+        if val == "false":
+            return False
+        if val == "null":
+            return None
+        if re.fullmatch(r"-?\d+", val):
+            return int(val)
+        if re.fullmatch(r"-?\d+\.\d+", val):
+            return float(val)
+        return val
+
+    doc = {}
+    while pos < len(tokens):
+        k_kind, k = tokens[pos]
+        assert k_kind in ("STR", "ATOM"), f"bad top-level key {tokens[pos]}"
+        pos += 1
+        assert tokens[pos][0] in ("=", ":"), f"expected =/: after {k}"
+        pos += 1
+        doc[k] = parse_val()
+    return doc
+
+doc = parse_spa_json(wp_conf.read_text())
+alsa_rules = doc["monitor.alsa.rules"]
+dsp_rules = doc["node.software-dsp.rules"]
+assert alsa_rules and dsp_rules
+
+paths = []
+for rule in dsp_rules:
+    fp = rule.get("actions", {}).get("create-filter", {}).get("filter-path")
+    if isinstance(fp, str) and fp.startswith("/usr/share/asahi-audio/"):
+        paths.append(fp)
+assert paths, "no active create-filter paths found in node.software-dsp.rules"
+for rel in paths:
+    graph = root / rel.lstrip("/")
+    assert graph.is_file() and graph.stat().st_size > 0, f"missing or empty filter graph: {rel}"
+    for asset in re.findall(r'"(/usr/share/asahi-audio/[^"]+)"', graph.read_text()):
+        target = root / asset.lstrip("/")
+        assert target.is_file() and target.stat().st_size > 0, f"missing or empty FIR asset {asset} (from {rel})"
+
+for required in (
+    "usr/share/asahi-audio/j316/graph.json",
+    "usr/share/asahi-audio/j413/graph.json",
+    "usr/share/asahi-audio/j616/graph.json",
+    "usr/share/asahi-audio/j700/graph.json",
+    "usr/share/asahi-audio/j700/48.wav",
+):
+    p = root / required
+    assert p.is_file() and p.stat().st_size > 0, f"missing required v1 speaker asset: {required}"
+
+assert "/usr/share/asahi-audio/j413/graph-j713.json" not in paths, "J713 speaker graph must stay gated"
+assert "/usr/share/asahi-audio/j314/graph-j714.json" not in paths, "J714 speaker graph must stay gated"
+
+def has_dsp_filter(required_matches, expected_path):
+    for rule in dsp_rules:
+        if rule.get("actions", {}).get("create-filter", {}).get("filter-path") != expected_path:
+            continue
+        matches = rule.get("matches", [])
+        if all(any(all(m.get(k) == v for k, v in req.items()) for m in matches) for req in required_matches):
+            return True
+    return False
+
+assert has_dsp_filter([{"api.alsa.path": "hw:AppleJ713HPAI,0"}], "/usr/share/asahi-audio/j413/mic-j713.json"), \
+    "J713 mic create-filter rule must stay active"
+assert has_dsp_filter(
+    [{"api.alsa.path": "hw:AppleJ714AOP,0"}, {"api.alsa.path": "hw:AppleJ714HPAI,0"}],
+    "/usr/share/asahi-audio/j714/mic.json",
+), "J714 mic create-filter rule must stay active"
+
+for card in ("AppleJ713", "AppleJ714"):
+    disabled = None
+    for rule in alsa_rules:
+        if any(m == {"alsa.id": card, "alsa.device": 1} for m in rule.get("matches", [])):
+            props = rule.get("actions", {}).get("update-props", {})
+            if "node.disabled" in props:
+                disabled = props["node.disabled"]
+    assert disabled is True, f"{card} PCM 1 must end disabled via actions.update-props.node.disabled = true"
+VERIFY
 }
